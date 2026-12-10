@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import socket
 import time
 import urllib.parse
@@ -69,6 +70,64 @@ def clear_dns_cache() -> None:
     _DOH_COOLDOWN_UNTIL = 0.0
 
 
+def _is_public_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def is_safe_public_http_url(url: str, require_https: bool = False) -> tuple[bool, str]:
+    """Validate that url is http(s) and does not target local/private/metadata IP ranges."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False, "URL is empty"
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except Exception:
+        return False, "Malformed URL"
+    scheme = (parsed.scheme or "").lower()
+    if require_https:
+        if scheme != "https":
+            return False, "Only https:// URLs are allowed"
+    elif scheme not in ("http", "https"):
+        return False, "Only http:// or https:// URLs are allowed"
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False, "URL host is missing"
+    if host in ("localhost", "ip6-localhost", "ip6-loopback") or host.endswith(
+        (".local", ".internal", ".localhost")
+    ):
+        return False, "Local or internal hostnames are not allowed"
+
+    try:
+        ipaddress.ip_address(host)
+        if not _is_public_ip(host):
+            return False, "Private or reserved IP addresses are not allowed"
+        return True, ""
+    except ValueError:
+        pass
+
+    try:
+        infos = socket.getaddrinfo(host, None)
+        resolved = [info[4][0] for info in infos if info[4]]
+        if resolved and not all(_is_public_ip(ip) for ip in resolved):
+            return False, "Hostname resolves to a private or reserved IP address"
+    except Exception:
+        # Allow transient DNS failure to be handled by caller or DoH
+        pass
+    return True, ""
+
+
 def _system_resolve(host: str) -> list[str]:
     try:
         infos = socket.getaddrinfo(host, None)
@@ -94,8 +153,10 @@ def resolve_doh(hostname: str, mode: str = "cloudflare", custom_url: str = "") -
     if mode == "custom":
         base = (custom_url or "").strip()
         if base:
-            sep = "&" if "?" in base else "?"
-            candidates.append(f"{base}{sep}name={{host}}&type=A")
+            ok, _ = is_safe_public_http_url(base, require_https=True)
+            if ok:
+                sep = "&" if "?" in base else "?"
+                candidates.append(f"{base}{sep}name={{host}}&type=A")
     else:
         candidates = list((DOH_MODES.get(mode) or DOH_MODES["cloudflare"])["urls"])
 
@@ -129,8 +190,13 @@ def resolve_doh(hostname: str, mode: str = "cloudflare", custom_url: str = "") -
 
 def test_dns(mode: str, custom_url: str = "") -> dict[str, Any]:
     start = time.time()
-    if mode == "custom" and not (custom_url or "").strip():
-        return {"success": False, "latency_ms": -1, "message": "Enter a Custom DoH URL first"}
+    if mode == "custom":
+        raw_custom = (custom_url or "").strip()
+        if not raw_custom:
+            return {"success": False, "latency_ms": -1, "message": "Enter a Custom DoH URL first"}
+        ok, err = is_safe_public_http_url(raw_custom, require_https=True)
+        if not ok:
+            return {"success": False, "latency_ms": -1, "message": err}
     if mode == "off":
         ips = _system_resolve("google.com")
         return {

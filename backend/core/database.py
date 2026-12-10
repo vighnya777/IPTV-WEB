@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import sqlite3
@@ -24,6 +25,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "selected_vega_provider": "",
     "selected_extension": "",
 }
+
+INTERNAL_SETTING_KEYS: frozenset[str] = frozenset({"app_secret_key", "flask_secret_key"})
 
 
 def _connect() -> sqlite3.Connection:
@@ -64,6 +67,7 @@ def init_db() -> None:
                 code_hash TEXT NOT NULL,
                 expires_at REAL NOT NULL,
                 used INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL
             );
 
@@ -186,6 +190,10 @@ def init_db() -> None:
             );
             """
         )
+        try:
+            conn.execute("ALTER TABLE otp_codes ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
 
 
 # ── Settings ────────────────────────────────────────────────────────────────
@@ -232,7 +240,8 @@ def get_all_settings(owner_key: str = "global") -> dict[str, str]:
             for row in conn.execute(
                 "SELECT key, value FROM settings WHERE owner_key = ?", (ok,)
             ).fetchall():
-                out[row["key"]] = row["value"]
+                if row["key"] not in INTERNAL_SETTING_KEYS:
+                    out[row["key"]] = row["value"]
     return out
 
 
@@ -349,7 +358,18 @@ def verify_otp_record(email: str, purpose: str, code_hash: str) -> tuple[bool, s
         if now > float(row["expires_at"]):
             conn.execute("UPDATE otp_codes SET used = 1 WHERE id = ?", (row["id"],))
             return False, "OTP code has expired. Please request a new code."
-        if str(row["code_hash"]) != str(code_hash):
+        if not hmac.compare_digest(str(row["code_hash"]), str(code_hash)):
+            attempts = int(row["attempts"] or 0) + 1
+            if attempts >= 5:
+                conn.execute(
+                    "UPDATE otp_codes SET attempts = ?, used = 1 WHERE id = ?",
+                    (attempts, row["id"]),
+                )
+                return False, "Too many invalid OTP attempts. Please request a new code."
+            conn.execute(
+                "UPDATE otp_codes SET attempts = ? WHERE id = ?",
+                (attempts, row["id"]),
+            )
             return False, "Invalid OTP code. Please check and try again."
         conn.execute("UPDATE otp_codes SET used = 1 WHERE id = ?", (row["id"],))
         return True, "Verified"
@@ -843,9 +863,12 @@ def import_backup(data: dict[str, Any], owner_key: str = "global") -> dict[str, 
     counts = {"providers": 0, "extensions": 0, "settings": 0, "bookmarks": 0}
     for p in data.get("providers") or []:
         if isinstance(p, dict) and p.get("url"):
+            p_url = str(p["url"]).strip()
+            if p_url.lower().startswith("file:"):
+                continue
             add_provider(
                 str(p.get("name") or "Provider"),
-                str(p["url"]),
+                p_url,
                 str(p.get("type") or "VEGA"),
                 str(p.get("user_agent") or ""),
                 owner_key,
@@ -856,6 +879,8 @@ def import_backup(data: dict[str, Any], owner_key: str = "global") -> dict[str, 
             set_extension_installed(ext.strip(), True, "", owner_key)
             counts["extensions"] += 1
     for k, v in (data.get("settings") or {}).items():
+        if str(k) in INTERNAL_SETTING_KEYS:
+            continue
         set_setting(str(k), str(v), owner_key)
         counts["settings"] += 1
     for b in data.get("bookmarks") or []:

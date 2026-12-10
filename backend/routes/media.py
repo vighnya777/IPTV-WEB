@@ -14,7 +14,7 @@ import requests
 from flask import Blueprint, Response, jsonify, request, stream_with_context
 
 from backend.auth import stream_guard
-from backend.core import remote_zip, stream_selector
+from backend.core import dns_resolver, remote_zip, stream_selector
 
 bp = Blueprint("media", __name__)
 
@@ -31,6 +31,9 @@ def _resolve_media_target(
             return unsealed
     url = (raw_url or "").strip()
     if not url.lower().startswith(("http://", "https://")):
+        return None
+    ok, _ = dns_resolver.is_safe_public_http_url(url)
+    if not ok:
         return None
     hdrs: dict[str, str] = {}
     if raw_headers:
@@ -222,6 +225,30 @@ def _stream_ffmpeg_transcode(url: str, req_headers: dict[str, str], start_sec: f
     )
 
 
+def _safe_upstream_get(
+    url: str,
+    headers: dict[str, str],
+    stream: bool = True,
+    timeout: int = 20,
+    max_redirects: int = 5,
+) -> requests.Response:
+    current = url
+    for _ in range(max_redirects + 1):
+        ok, err = dns_resolver.is_safe_public_http_url(current)
+        if not ok:
+            raise ValueError(err or "Blocked target URL")
+        resp = requests.get(
+            current, headers=headers, stream=stream, allow_redirects=False, timeout=timeout
+        )
+        if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+            nxt = urllib.parse.urljoin(current, resp.headers["Location"])
+            resp.close()
+            current = nxt
+            continue
+        return resp
+    raise ValueError("Too many redirects")
+
+
 @bp.route("/api/proxy")
 def api_proxy():
     resolved = _resolve_media_target(
@@ -247,9 +274,9 @@ def api_proxy():
         req_headers["Range"] = request.headers["Range"]
 
     try:
-        upstream = requests.get(
-            url, headers=req_headers, stream=True, allow_redirects=True, timeout=20
-        )
+        upstream = _safe_upstream_get(url, req_headers, stream=True, timeout=20)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     except Exception as exc:
         return jsonify({"error": f"Upstream proxy error: {exc}"}), 502
 
@@ -315,8 +342,9 @@ def api_probe_duration():
 def api_stream_token():
     data = request.get_json(silent=True) or {}
     url = str(data.get("url") or "").strip()
-    if not url.lower().startswith(("http://", "https://")):
-        return jsonify({"error": "Valid http(s) url is required"}), 400
+    ok, err = dns_resolver.is_safe_public_http_url(url)
+    if not ok:
+        return jsonify({"error": err or "Valid public http(s) url is required"}), 400
     hdrs = data.get("headers") if isinstance(data.get("headers"), dict) else {}
     tok = stream_guard.seal_stream(url, hdrs)
     return jsonify(
@@ -342,9 +370,12 @@ def api_download():
     ).strip() or "video.mp4"
 
     req_headers = {"User-Agent": stream_selector.CHROME_UA, **extra_hdrs}
-    upstream = requests.get(
-        url, headers=req_headers, stream=True, allow_redirects=True, timeout=20
-    )
+    try:
+        upstream = _safe_upstream_get(url, req_headers, stream=True, timeout=20)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"error": f"Download error: {exc}"}), 502
     headers = {
         "Content-Type": upstream.headers.get("Content-Type", "application/octet-stream"),
         "Content-Disposition": f'attachment; filename="{filename}"',

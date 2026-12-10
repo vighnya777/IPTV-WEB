@@ -9,6 +9,10 @@ from typing import Any
 
 import requests
 
+from backend.core import dns_resolver
+
+_UPLOADS_DIR = (Path(__file__).resolve().parent.parent.parent / "uploads").resolve()
+
 _PLAYLIST_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _CACHE_TTL = 300.0
 
@@ -87,10 +91,15 @@ def fetch_m3u_channels(
         if cached and (time.time() - cached[0]) < _CACHE_TTL:
             return cached[1]
 
-    if url.startswith("file://"):
-        local_path = Path(url[7:])
+    if url.lower().startswith("file://"):
+        local_path = Path(url[7:]).resolve()
+        if not local_path.is_relative_to(_UPLOADS_DIR):
+            raise ValueError("Local file:// playlists are restricted to the uploads directory")
         text = local_path.read_text(encoding="utf-8", errors="replace")
     else:
+        ok, err = dns_resolver.is_safe_public_http_url(url)
+        if not ok:
+            raise ValueError(err or "Invalid playlist URL")
         resp = requests.get(
             url,
             headers={"User-Agent": user_agent or _DEFAULT_UA, "Accept": "*/*"},

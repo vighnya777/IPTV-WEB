@@ -22,7 +22,7 @@ def api_health():
             "status": "ok",
             "app": "IPTVMine Pro Web",
             "version": "2.6.1-python",
-            "node_available": bool(shutil.which("node")),
+            "node_available": bool(vega_runner.find_node_binary()),
             "ffmpeg_available": bool(shutil.which("ffmpeg")),
         }
     )
@@ -49,6 +49,8 @@ def api_settings():
         data = request.get_json(silent=True) or {}
         if isinstance(data, dict):
             for k, v in data.items():
+                if str(k) in database.INTERNAL_SETTING_KEYS:
+                    continue
                 database.set_setting(str(k), str(v), owner)
             if "dns_mode" in data or "custom_doh_url" in data:
                 dns_resolver.clear_dns_cache()
@@ -96,6 +98,8 @@ def api_providers():
     url = str(data.get("url") or "").strip()
     if not url:
         return jsonify({"error": "Provider URL is required"}), 400
+    if url.lower().startswith("file:"):
+        return jsonify({"error": "file:// provider URLs cannot be added directly; upload an M3U file instead"}), 400
     name = (
         str(data.get("name") or "").strip()
         or ([p for p in url.split("/") if p][-1] if "/" in url else "Provider")
