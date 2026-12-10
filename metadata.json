@@ -1,0 +1,5 @@
+{
+  "name": "IPTVMine Pro — Web & Smart TV",
+  "description": "Live TV (M3U/M3U8), VOD Movies & Series via Vega JS extensions, HLS/Range proxy, remote ZIP season-pack streaming, watch history, and Smart TV UI.",
+  "requestFramePermissions": []
+}

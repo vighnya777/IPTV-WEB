@@ -994,6 +994,7 @@ function _buildResolvePayload(link, title, mediaType) {
     link,
     type: mediaType,
     title: matchedEp?.title || title || "",
+    season_title: state.currentDetailSeasonTitle || matchedEp?.sub || "",
     movie_title: state.currentDetail?.displayTitle || state.currentDetail?.meta?.title || state.currentDetail?.title || "",
     meta: state.currentDetail.meta,
   };
@@ -1136,8 +1137,16 @@ function _parseQualityMeta(srvTitle, explicitQuality = "") {
 
 function _extractStrictEpisodeNum(text) {
   const s = String(text || "").trim();
-  const m = s.match(/\b(?:s\d{1,2}\s*[-._ ]*)?(?:episode|ep\.?|e)\s*[-._ ]*0*(\d{1,4})\b(?!\s*[-–—]\s*\d)/i);
-  if (m) return Number(m[1]);
+  const resNums = new Set([240, 360, 480, 540, 720, 1080, 1440, 2160]);
+  const m = s.match(/\b(?:s\d{1,2}\s*[-._ ]*)?(?:episode|ep\.?|e)\s*[-._ ]*0*(\d{1,4})\b(?:\s*[-–—]\s*0*(\d{1,4})\b)?/i);
+  if (m) {
+    const first = Number(m[1]);
+    const second = m[2] ? Number(m[2]) : null;
+    if (second !== null && second > first && second <= 200 && !resNums.has(second) && !(second >= 1900 && second <= 2100)) {
+      return null;
+    }
+    return first;
+  }
   const m2 = s.match(/^0*(\d{1,4})\s*(?:[-–—:].*)?$/);
   return m2 ? Number(m2[1]) : null;
 }

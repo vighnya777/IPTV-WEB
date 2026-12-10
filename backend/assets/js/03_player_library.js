@@ -21,6 +21,31 @@ function openPlayer(title, subtitle, streams, mediaType = "movie", extraMeta = {
   playStreamIndex(0);
 }
 
+function _withTranscodeStart(url, sec) {
+  try {
+    const u = new URL(url, window.location.origin);
+    u.searchParams.set("transcode", "1");
+    if (sec > 0.5) u.searchParams.set("start", sec.toFixed(1));
+    else u.searchParams.delete("start");
+    return `${u.pathname}${u.search}`;
+  } catch {
+    const base = String(url || "").replace(/[&?]start=[^&]*/g, "");
+    const sep = base.includes("?") ? "&" : "?";
+    return `${base}${base.includes("transcode=1") ? "" : sep + "transcode=1"}${sec > 0.5 ? "&start=" + sec.toFixed(1) : ""}`;
+  }
+}
+
+function seekTranscodeStream(targetSec) {
+  const video = document.getElementById("videoPlayer");
+  if (!video || !state._activeTranscodeBaseUrl) return;
+  const clamped = Math.max(0, Math.min(state._transcodeDuration || targetSec, Number(targetSec) || 0));
+  state._transcodeStartOffset = clamped;
+  setCinemaBuffering(true, "Seeking...");
+  video.src = _withTranscodeStart(state._activeTranscodeBaseUrl, clamped);
+  video.play().catch(() => {});
+  pokePlayerHud();
+}
+
 function playStreamIndex(index) {
   const s = state.playerStreams[index];
   if (!s) return;
@@ -28,6 +53,8 @@ function playStreamIndex(index) {
   const errEl = document.getElementById("playerError");
   errEl.style.display = "none";
   state._transcodeStartOffset = 0;
+  state._transcodeDuration = 0;
+  state._activeTranscodeBaseUrl = "";
   setCinemaBuffering(true, "Loading stream...");
 
   if (state.hls) {
@@ -58,9 +85,11 @@ function playStreamIndex(index) {
   clearTimeout(state.playerFallbackTimer);
   video.onerror = null;
   video.onloadedmetadata = null;
+  video.onloadeddata = null;
 
   const proxied = (s.alreadyProxied || String(s.link || "").startsWith("/api/")) ? s.link : proxyUrl(s.link, s.headers || {});
   const isHls = Boolean(s.is_hls) || s.link.toLowerCase().includes(".m3u8") || (s.type || "").toLowerCase() === "m3u8";
+  const isTranscode = Boolean(s.is_transcode) || proxied.includes("transcode=1");
   const serverLabel = s.server || `Server ${index + 1}`;
   let failedOnce = false;
 
@@ -69,6 +98,22 @@ function playStreamIndex(index) {
     setCinemaBuffering(false);
     failedOnce = true;
     clearTimeout(state.playerFallbackTimer);
+    // Auto-transcode unsupported MKV/HEVC proxy streams to H.264+AAC MP4 before giving up
+    if (!isHls && !isTranscode && proxied.startsWith("/api/proxy") && !s._triedAutoTranscode) {
+      s._triedAutoTranscode = true;
+      const tcUrl = _withTranscodeStart(proxied, 0);
+      showToast("Switching to Browser Compatible (MP4) mode...");
+      state.playerStreams[index] = {
+        ...s,
+        server: `Browser Compatible (MP4) • ${serverLabel}`,
+        link: tcUrl,
+        is_transcode: true,
+        alreadyProxied: true,
+        _triedAutoTranscode: true,
+      };
+      playStreamIndex(index);
+      return;
+    }
     if (index + 1 < state.playerStreams.length) {
       showToast(`${serverLabel} unsupported — switching to next server...`);
       const selEl = document.getElementById("playerServerSelect");
@@ -85,6 +130,8 @@ function playStreamIndex(index) {
       errEl.style.display = "flex";
     }
   };
+
+  const resumeAt = Number(state.playerMeta?.startSec || 0);
 
   if (isHls && window.Hls && window.Hls.isSupported()) {
     const hls = new window.Hls({ enableWorker: true });
@@ -113,26 +160,51 @@ function playStreamIndex(index) {
       if (data.fatal) handlePlaybackFailure("HLS stream failed to load on this server.");
     });
   } else {
-    video.src = proxied;
+    if (isTranscode) {
+      state._activeTranscodeBaseUrl = proxied;
+      const startFrom = resumeAt > 3 ? resumeAt : 0;
+      state._transcodeStartOffset = startFrom;
+      video.src = _withTranscodeStart(proxied, startFrom);
+      const probeQuery = s.token
+        ? `/api/probe-duration?t=${encodeURIComponent(s.token)}`
+        : proxied.replace("/api/proxy?", "/api/probe-duration?");
+      if (probeQuery.startsWith("/api/probe-duration")) {
+        api(probeQuery)
+          .then((d) => {
+            if (d?.duration > 0 && state._activeTranscodeBaseUrl === proxied) {
+              state._transcodeDuration = d.duration;
+            }
+          })
+          .catch(() => {});
+      }
+    } else {
+      video.src = proxied;
+    }
+
     video.onloadedmetadata = () => {
       clearTimeout(state.playerFallbackTimer);
+    };
+    video.onloadeddata = () => {
+      // Detect audio-only black-screen HEVC playback in browsers that accept MKV container but lack HEVC decoder
+      if (!isTranscode && video.videoWidth === 0 && state.playerMeta?.mediaType !== "audio") {
+        handlePlaybackFailure("Video codec (HEVC/H.265) not supported natively — transcoding...");
+      }
     };
     video.onerror = () => handlePlaybackFailure(
       /download\s*only|gdrive/i.test(serverLabel)
         ? `${serverLabel} is a download-only link and cannot stream directly in the browser.`
         : "This video format or source could not be played in the browser."
     );
-    if (index + 1 < state.playerStreams.length) {
+    if (index + 1 < state.playerStreams.length || (!isTranscode && proxied.startsWith("/api/proxy"))) {
       state.playerFallbackTimer = setTimeout(() => {
         if (video.readyState < 1) handlePlaybackFailure("Stream timed out.");
-      }, 12000);
+      }, isTranscode ? 22000 : 12000);
     }
   }
 
-  const resumeAt = Number(state.playerMeta?.startSec || 0);
-  if (resumeAt > 3) {
+  if (!isTranscode && resumeAt > 3) {
     const onMeta = () => {
-      if (video.duration && resumeAt < video.duration - 5) video.currentTime = resumeAt;
+      if (video.duration && isFinite(video.duration) && resumeAt < video.duration - 5) video.currentTime = resumeAt;
       video.removeEventListener("loadedmetadata", onMeta);
     };
     video.addEventListener("loadedmetadata", onMeta);
@@ -154,6 +226,8 @@ function switchPlayerStream(val) {
 function savePlaybackHistory(streamUrl) {
   const video = document.getElementById("videoPlayer");
   if (!state.playerMeta) return;
+  const curPos = (state._transcodeStartOffset || 0) + (video.currentTime || 0);
+  const rawDur = state._transcodeDuration || (isFinite(video.duration) ? video.duration : 0);
   api("/api/history", {
     method: "POST",
     body: JSON.stringify({
@@ -166,8 +240,8 @@ function savePlaybackHistory(streamUrl) {
       provider_url: state.playerMeta.provider_url || "",
       scraper_value: state.playerMeta.scraper_value || "",
       meta_link: state.playerMeta.meta_link || "",
-      position_sec: video.currentTime || 0,
-      duration_sec: video.duration || 0,
+      position_sec: curPos,
+      duration_sec: rawDur,
     }),
   }).catch(() => {});
 }
@@ -551,9 +625,11 @@ document.addEventListener("keydown", (e) => {
   } else if (document.getElementById("playerModal").style.display !== "none") {
     const video = document.getElementById("videoPlayer");
     if (e.key === "ArrowRight") {
-      video.currentTime = Math.min((video.duration || 0), video.currentTime + 10);
+      e.preventDefault();
+      seekPlayer(10);
     } else if (e.key === "ArrowLeft") {
-      video.currentTime = Math.max(0, video.currentTime - 10);
+      e.preventDefault();
+      seekPlayer(-10);
     } else if (e.key === " ") {
       e.preventDefault();
       video.paused ? video.play() : video.pause();
@@ -586,15 +662,21 @@ function seekPlayer(deltaSec) {
   const curSrc = v.currentSrc || v.src || "";
 
   // Handle ffmpeg transcoded pipe streams via server-side ?start= seeking
-  if (curSrc.includes("transcode=1")) {
+  if (curSrc.includes("transcode=1") || state._activeTranscodeBaseUrl) {
     const baseOffset = Number(state._transcodeStartOffset || 0);
-    const targetSec = Math.max(0, Math.floor(baseOffset + (v.currentTime || 0) + deltaSec));
-    state._transcodeStartOffset = targetSec;
-    const u = new URL(curSrc, window.location.origin);
-    u.searchParams.set("start", String(targetSec));
-    setCinemaBuffering(true, `Seeking to ${_fmtPlayerClock(targetSec)}...`);
-    v.src = u.pathname + u.search;
-    v.play().catch(() => {});
+    const maxDur = Number(state._transcodeDuration || 0);
+    const rawTarget = Math.max(0, Math.floor(baseOffset + (v.currentTime || 0) + deltaSec));
+    const targetSec = maxDur > 0 ? Math.min(Math.max(0, Math.floor(maxDur - 2)), rawTarget) : rawTarget;
+    if (typeof seekTranscodeStream === "function") {
+      seekTranscodeStream(targetSec);
+    } else {
+      state._transcodeStartOffset = targetSec;
+      const u = new URL(curSrc, window.location.origin);
+      u.searchParams.set("start", String(targetSec));
+      setCinemaBuffering(true, `Seeking to ${_fmtPlayerClock(targetSec)}...`);
+      v.src = u.pathname + u.search;
+      v.play().catch(() => {});
+    }
     pokePlayerHud();
     return;
   }

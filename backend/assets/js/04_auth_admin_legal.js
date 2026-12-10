@@ -910,19 +910,31 @@ function setPlayerVolume(val) {
 
 function onCinemaSeekInput(val) {
   const v = document.getElementById("videoPlayer");
-  if (!v || !v.duration) return;
-  v.currentTime = (Number(val) / 1000) * v.duration;
-  pokePlayerHud();
+  const dur = state._transcodeDuration || (v && isFinite(v.duration) && v.duration > 0 ? v.duration : 0);
+  if (!v || !dur) return;
+  const target = (Number(val) / 1000) * dur;
+  if (state._activeTranscodeBaseUrl && typeof seekTranscodeStream === "function") {
+    seekTranscodeStream(target);
+  } else {
+    v.currentTime = target;
+    pokePlayerHud();
+  }
 }
 
 function seekFromBarClick(e) {
   const wrap = document.getElementById("cinemaSeekWrap");
   const v = document.getElementById("videoPlayer");
-  if (!wrap || !v || !v.duration) return;
+  const dur = state._transcodeDuration || (v && isFinite(v.duration) && v.duration > 0 ? v.duration : 0);
+  if (!wrap || !v || !dur) return;
   const rect = wrap.getBoundingClientRect();
   const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-  v.currentTime = ratio * v.duration;
-  pokePlayerHud();
+  const target = ratio * dur;
+  if (state._activeTranscodeBaseUrl && typeof seekTranscodeStream === "function") {
+    seekTranscodeStream(target);
+  } else {
+    v.currentTime = target;
+    pokePlayerHud();
+  }
 }
 
 function toggleAutoNext() {
@@ -968,7 +980,7 @@ function bindCinemaPlayerEvents() {
   _cinemaBound = true;
   const updateProgress = () => {
     const cur = (state._transcodeStartOffset || 0) + (v.currentTime || 0);
-    const dur = isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+    const dur = state._transcodeDuration || (isFinite(v.duration) && v.duration > 0 ? v.duration : 0);
     const curEl = document.getElementById("cinemaCurTime");
     const durEl = document.getElementById("cinemaDurTime");
     const fill = document.getElementById("cinemaSeekFill");
@@ -981,7 +993,7 @@ function bindCinemaPlayerEvents() {
       if (fill) fill.style.width = `${pct}%`;
       if (range) range.value = String(Math.round(pct * 10));
       if (bufEl && v.buffered && v.buffered.length) {
-        const bEnd = v.buffered.end(v.buffered.length - 1);
+        const bEnd = (state._transcodeStartOffset || 0) + v.buffered.end(v.buffered.length - 1);
         bufEl.style.width = `${Math.min(100, (bEnd / dur) * 100)}%`;
       }
     }
